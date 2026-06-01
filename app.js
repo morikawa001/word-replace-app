@@ -18,37 +18,42 @@ function readFileAsArrayBuffer(file) {
   });
 }
 
-/**
- * CSVをUTF-8またはShift-JISで読み込む。
- * BOM付きUTF-8 / 通常UTF-8 / Shift-JIS を自動判別する。
- */
-function readCsvFile(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = reject;
-    reader.onload = () => {
-      const buf = reader.result;
-      const bytes = new Uint8Array(buf);
+async function readCsvOrExcel(file) {
+  const ext = file.name.split('.').pop().toLowerCase();
+  const buf = await readFileAsArrayBuffer(file);
 
-      // BOM付きUTF-8判定 (EF BB BF)
-      if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-        const text = new TextDecoder('utf-8').decode(bytes.slice(3));
-        resolve(text);
-        return;
-      }
+  if (ext === 'xlsx' || ext === 'xls') {
+    const workbook = XLSX.read(new Uint8Array(buf), { type: 'array' });
+    const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+    const json = XLSX.utils.sheet_to_json(firstSheet, { header: 1 });
+    if (json.length < 2) throw new Error('Excelにデータがありません。');
+    const headers = json[0].map(String);
+    const rows = json.slice(1).map((row) => {
+      const obj = {};
+      headers.forEach((h, i) => { obj[h] = row[i] !== undefined ? row[i] : ''; });
+      return obj;
+    });
+    return { headers, rows };
+  }
 
-      // UTF-8として試みる
-      try {
-        const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-        resolve(text);
-      } catch {
-        // 失敗したらShift-JISとして読み直す
-        const text = new TextDecoder('shift-jis').decode(bytes);
-        resolve(text);
-      }
-    };
-    reader.readAsArrayBuffer(file);
-  });
+  const bytes = new Uint8Array(buf);
+  let text;
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    text = new TextDecoder('utf-8').decode(bytes.slice(3));
+  } else {
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      text = new TextDecoder('shift-jis').decode(bytes);
+    }
+  }
+
+  const parsed = Papa.parse(text, { header: true, skipEmptyLines: true });
+  if (!parsed.data || parsed.data.length === 0) {
+    throw new Error('CSVにデータ行がありません。');
+  }
+  const headers = Object.keys(parsed.data[0]);
+  return { headers, rows: parsed.data };
 }
 
 function escapeXml(text) {
@@ -65,6 +70,63 @@ function replaceNameInDocumentXml(xmlText, name) {
   return xmlText.replace(/氏名/g, escapedName);
 }
 
+async function docxToPdf(docxBuffer) {
+  const arrayBuffer = docxBuffer instanceof ArrayBuffer ? docxBuffer : await new Response(docxBuffer).arrayBuffer();
+  const result = await mammoth.convertToHtml({ arrayBuffer });
+  const html = result.value;
+
+  const container = document.createElement('div');
+  container.innerHTML = `
+    <style>
+      body { font-family: "Noto Sans JP", "MS Gothic", sans-serif; font-size: 12pt; line-height: 1.6; }
+      p { margin: 0 0 8pt 0; }
+    </style>
+    <div style="padding: 40px; background: #fff; color: #000;">${html}</div>
+  `;
+  container.style.position = 'absolute';
+  container.style.left = '-9999px';
+  container.style.top = '0';
+  container.style.width = '794px';
+  document.body.appendChild(container);
+
+  if (document.fonts && document.fonts.ready) {
+    await document.fonts.ready;
+  }
+  await new Promise(r => setTimeout(r, 300));
+
+  const canvas = await html2canvas(container, {
+    scale: 2,
+    useCORS: true,
+    backgroundColor: '#ffffff',
+    width: 794,
+    windowWidth: 794,
+  });
+
+  document.body.removeChild(container);
+
+  const imgData = canvas.toDataURL('image/png');
+  const pdf = new jspdf.jsPDF('p', 'mm', 'a4');
+  const pageWidth = pdf.internal.pageSize.getWidth();
+  const pageHeight = pdf.internal.pageSize.getHeight();
+  const imgWidth = pageWidth;
+  const imgHeight = (canvas.height * imgWidth) / canvas.width;
+
+  let heightLeft = imgHeight;
+  let position = 0;
+
+  pdf.addImage(imgData, 'PNG', 0, position, imgWidth, imgHeight);
+  heightLeft -= pageHeight;
+
+  while (heightLeft > 0) {
+    position = heightLeft - imgHeight;
+    pdf.addPage();
+    pdf.addImage(imgData, 'PNG', 0, position, imgWidth, imgHeight);
+    heightLeft -= pageHeight;
+  }
+
+  return pdf.output('blob');
+}
+
 async function generateDocuments() {
   const date = dateInput.value.trim();
   const docxFile = docxInput.files[0];
@@ -77,48 +139,37 @@ async function generateDocuments() {
     throw new Error('Wordファイルを選択してください。');
   }
   if (!csvFile) {
-    throw new Error('CSVファイルを選択してください。');
+    throw new Error('CSVまたはExcelファイルを選択してください。');
   }
 
-  const [docxBuffer, csvText] = await Promise.all([
+  const [docxBuffer, table] = await Promise.all([
     readFileAsArrayBuffer(docxFile),
-    readCsvFile(csvFile),
+    readCsvOrExcel(csvFile),
   ]);
 
-  // PapaParse: errors があっても data は有効なので除去してチェックしない
-  const parsed = Papa.parse(csvText, {
-    header: true,
-    skipEmptyLines: true,
-  });
+  const { headers, rows } = table;
+  const nameKey = headers.find((h) => String(h).replace(/\s/g, '') === '氏名');
 
-  if (!parsed.data || parsed.data.length === 0) {
-    throw new Error('CSVにデータ行がありません。');
-  }
-
-  // ヘッダー名を診断用に表示してから氏名列を探す
-  const headers = Object.keys(parsed.data[0]);
-  const nameKey = headers.find((h) => h.replace(/\s/g, '') === '氏名');
   if (!nameKey) {
-    throw new Error(
-      `CSVに「氏名」列が見つかりません。検出された列名: ${headers.join(', ')}`
-    );
+    throw new Error(`「氏名」列が見つかりません。検出された列名: ${headers.join(', ')}`);
   }
 
-  const rows = parsed.data.filter((row) => row[nameKey] && String(row[nameKey]).trim());
-  if (!rows.length) {
+  const nameRows = rows.filter((row) => row[nameKey] && String(row[nameKey]).trim());
+  if (!nameRows.length) {
     throw new Error('「氏名」列にデータがありません。');
   }
 
   const sourceZip = await JSZip.loadAsync(docxBuffer);
   const documentXmlFile = sourceZip.file('word/document.xml');
   if (!documentXmlFile) {
-    throw new Error('DOCX内の word/document.xml が見つかりません。.docx ファイルか確認してください。');
+    throw new Error('DOCX内の word/document.xml が見つかりません。');
   }
 
   const originalDocumentXml = await documentXmlFile.async('string');
   const outputZip = new JSZip();
 
-  for (const row of rows) {
+  let processed = 0;
+  for (const row of nameRows) {
     const name = String(row[nameKey]).trim();
     if (!name) continue;
 
@@ -126,9 +177,15 @@ async function generateDocuments() {
     const replacedXml = replaceNameInDocumentXml(originalDocumentXml, name);
     clonedZip.file('word/document.xml', replacedXml);
 
-    const outputBuffer = await clonedZip.generateAsync({ type: 'blob' });
-    const fileName = `${name}_様_受講証_${date}.docx`;
-    outputZip.file(fileName, outputBuffer);
+    const replacedDocxBlob = await clonedZip.generateAsync({ type: 'blob' });
+    const replacedDocxBuffer = await replacedDocxBlob.arrayBuffer();
+    const pdfBlob = await docxToPdf(replacedDocxBuffer);
+
+    const fileName = `${name}_様_受講証_${date}.pdf`;
+    outputZip.file(fileName, pdfBlob);
+
+    processed++;
+    setStatus(`PDF生成中… ${processed} / ${nameRows.length} 件`);
   }
 
   const zipBlob = await outputZip.generateAsync({ type: 'blob' });
@@ -137,10 +194,10 @@ async function generateDocuments() {
 
 generateBtn.addEventListener('click', async () => {
   try {
-    setStatus('生成中です...');
+    setStatus('準備中…');
     generateBtn.disabled = true;
     await generateDocuments();
-    setStatus(`ZIPファイルを出力しました。`, 'success');
+    setStatus('ZIPファイル（PDF入り）を出力しました。', 'success');
   } catch (error) {
     setStatus(error.message || 'エラーが発生しました。', 'error');
   } finally {
