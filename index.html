@@ -8,6 +8,10 @@
     <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/file-saver@2.0.5/dist/FileSaver.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/mammoth@1.6.0/mammoth.browser.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   </head>
   <body>
     <div class="bg-grid"></div>
@@ -16,7 +20,7 @@
         <div class="hero-line"></div>
         <p class="eyebrow">TOA HEAVY INDUSTRIES / SECTION-9 / MATRIX NODE</p>
         <h1>受講証ジェネレーター</h1>
-        <p class="subtitle">DOCXテンプレート内の「氏名」をCSVの氏名列で置換し、一括出力します。</p>
+        <p class="subtitle">DOCXテンプレート内の「氏名」をCSV/Excelの氏名列で置換し、PDFを一括出力します。</p>
       </header>
 
       <section class="panel">
@@ -31,8 +35,8 @@
         </label>
 
         <label class="field">
-          <span>CSVファイル（氏名列を含む）</span>
-          <input id="csvInput" type="file" accept=".csv" />
+          <span>CSV / Excelファイル（氏名列を含む）</span>
+          <input id="csvInput" type="file" accept=".csv,.xlsx,.xls" />
         </label>
 
         <button id="generateBtn" class="generate-btn">出力</button>
